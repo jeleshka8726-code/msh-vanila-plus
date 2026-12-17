@@ -7,6 +7,13 @@ import org.bukkit.block.Block;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
+import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.event.block.BlockBurnEvent;
+import org.bukkit.event.block.BlockExplodeEvent;
+import org.bukkit.event.block.BlockPistonExtendEvent;
+import org.bukkit.event.block.BlockPistonRetractEvent;
+import org.bukkit.event.block.NotePlayEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -23,6 +30,8 @@ import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
 
+import java.io.File;
+import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.ThreadLocalRandom;
 
@@ -42,7 +51,7 @@ final class Lore implements Listener, CommandExecutor {
         brush.addIngredient(Material.GLOWSTONE_DUST);
         plugin.getServer().addRecipe(brush);
 
-        ShapelessRecipe radio = new ShapelessRecipe(radioKey, item(Material.ECHO_SHARD, radioKey, "Радио"));
+        ShapelessRecipe radio = new ShapelessRecipe(radioKey, item(Material.NOTE_BLOCK, radioKey, "Радио"));
         radio.addIngredient(Material.IRON_INGOT);
         radio.addIngredient(Material.COPPER_INGOT);
         radio.addIngredient(Material.REDSTONE);
@@ -50,6 +59,90 @@ final class Lore implements Listener, CommandExecutor {
 
         plugin.getServer().getScheduler().runTaskTimer(plugin, this::zone, 40L, 40L);
         plugin.getServer().getScheduler().runTaskTimer(plugin, this::invisible, 6000L, 6000L); // раз в 5 минут
+        file = new File(plugin.getDataFolder(), "radios.yml");
+        data = YamlConfiguration.loadConfiguration(file);
+    }
+
+    // поставленные радио: "мир,x,y,z" -> волна
+    private final File file;
+    private final YamlConfiguration data;
+
+    private String id(Block b) {
+        return b.getWorld().getName() + "," + b.getX() + "," + b.getY() + "," + b.getZ();
+    }
+
+    private boolean placed(Block b) {
+        return b.getType() == Material.NOTE_BLOCK && data.contains(id(b));
+    }
+
+    private void set(Block b, Integer wave) {
+        data.set(id(b), wave);
+        try {
+            data.save(file);
+        } catch (IOException ex) {
+            plugin.getLogger().warning("Не удалось сохранить radios.yml: " + ex.getMessage());
+        }
+    }
+
+    // есть ли рядом радио на этой волне
+    private boolean near(Player p, int wave, double distance) {
+        for (String key : data.getKeys(false)) {
+            String[] k = key.split(",");
+            if (!k[0].equals(p.getWorld().getName()) || (wave != 0 && data.getInt(key) != wave)) continue;
+            Location l = new Location(p.getWorld(), Integer.parseInt(k[1]), Integer.parseInt(k[2]), Integer.parseInt(k[3]));
+            if (l.distanceSquared(p.getLocation()) <= distance * distance) return true;
+        }
+        return false;
+    }
+
+    private int nearestWave(Player p) {
+        for (int wave = 1; wave <= 20; wave++) if (near(p, wave, 4)) return wave;
+        return 0;
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onRadioBreak(BlockBreakEvent e) {
+        Block b = e.getBlock();
+        if (!placed(b)) return;
+        e.setDropItems(false);
+        if (e.getPlayer().getGameMode() != GameMode.CREATIVE) {
+            ItemStack drop = item(Material.NOTE_BLOCK, radioKey, "Радио");
+            int wave = data.getInt(id(b));
+            drop.editMeta(m -> m.getPersistentDataContainer().set(radioKey, PersistentDataType.INTEGER, wave));
+            b.getWorld().dropItemNaturally(b.getLocation(), drop);
+        }
+        set(b, null);
+    }
+
+    // радио не взрывается, не горит, не двигается поршнями и не играет ноты
+    @EventHandler
+    public void onExplode(EntityExplodeEvent e) {
+        e.blockList().removeIf(this::placed);
+    }
+
+    @EventHandler
+    public void onBlockExplode(BlockExplodeEvent e) {
+        e.blockList().removeIf(this::placed);
+    }
+
+    @EventHandler
+    public void onBurn(BlockBurnEvent e) {
+        if (placed(e.getBlock())) e.setCancelled(true);
+    }
+
+    @EventHandler
+    public void onPush(BlockPistonExtendEvent e) {
+        if (e.getBlocks().stream().anyMatch(this::placed)) e.setCancelled(true);
+    }
+
+    @EventHandler
+    public void onPull(BlockPistonRetractEvent e) {
+        if (e.getBlocks().stream().anyMatch(this::placed)) e.setCancelled(true);
+    }
+
+    @EventHandler
+    public void onNote(NotePlayEvent e) {
+        if (placed(e.getBlock())) e.setCancelled(true);
     }
 
     private ItemStack item(Material material, NamespacedKey key, String name) {
@@ -78,6 +171,7 @@ final class Lore implements Listener, CommandExecutor {
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPlace(BlockPlaceEvent e) {
         touched.put(e.getBlock().getLocation(), e.getPlayer().getName());
+        if (is(e.getItemInHand(), radioKey)) set(e.getBlockPlaced(), channel(e.getItemInHand()));
     }
 
     @EventHandler
@@ -87,7 +181,14 @@ final class Lore implements Listener, CommandExecutor {
         ItemStack held = p.getInventory().getItemInMainHand();
         Block block = e.getClickedBlock();
 
-        if (is(held, radioKey) && (e.getAction() == Action.RIGHT_CLICK_AIR || e.getAction() == Action.RIGHT_CLICK_BLOCK)) {
+        // клик по поставленному радио меняет волну (с Shift можно строить рядом)
+        if (e.getAction() == Action.RIGHT_CLICK_BLOCK && block != null && placed(block)
+                && !p.isSneaking() && !is(held, brushKey)) {
+            e.setCancelled(true);
+            int next = data.getInt(id(block)) % 20 + 1;
+            set(block, next);
+            p.sendActionBar(Component.text("Волна " + next, NamedTextColor.AQUA));
+        } else if (is(held, radioKey) && e.getAction() == Action.RIGHT_CLICK_AIR) {
             int next = channel(held) % 20 + 1;
             held.editMeta(m -> m.getPersistentDataContainer().set(radioKey, PersistentDataType.INTEGER, next));
             p.sendActionBar(Component.text("Волна " + next, NamedTextColor.AQUA));
@@ -103,24 +204,25 @@ final class Lore implements Listener, CommandExecutor {
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         if (!(sender instanceof Player p) || args.length == 0) return false;
         ItemStack held = p.getInventory().getItemInMainHand();
-        if (!is(held, radioKey)) {
-            p.sendMessage(Component.text("Возьмите радио в руку", NamedTextColor.RED));
+        int wave = is(held, radioKey) ? channel(held) : nearestWave(p);
+        if (wave == 0) {
+            p.sendMessage(Component.text("Возьмите радио в руку или подойдите к нему", NamedTextColor.RED));
             return true;
         }
-        broadcast(channel(held), String.join(" ", args));
+        broadcast(wave, String.join(" ", args));
         return true;
     }
 
     // сообщения анонимные; слышат все, у кого есть радио на этой волне
     private void broadcast(int wave, String text) {
         for (Player p : plugin.getServer().getOnlinePlayers()) {
+            boolean hears = near(p, wave, 16);
             for (ItemStack s : p.getInventory().getContents()) {
-                if (is(s, radioKey) && channel(s) == wave) {
-                    p.sendMessage(Component.text("[Волна " + wave + "] " + text, NamedTextColor.AQUA));
-                    p.playSound(p.getLocation(), Sound.BLOCK_NOTE_BLOCK_HAT, 1f, 0.6f);
-                    break;
-                }
+                if (is(s, radioKey) && channel(s) == wave) hears = true;
             }
+            if (!hears) continue;
+            p.sendMessage(Component.text("[Волна " + wave + "] " + text, NamedTextColor.AQUA));
+            p.playSound(p.getLocation(), Sound.BLOCK_NOTE_BLOCK_HAT, 1f, 0.6f);
         }
     }
 
